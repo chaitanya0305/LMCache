@@ -13,6 +13,7 @@ The controller runs a background thread with an event-driven loop that:
 from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 import enum
+import math
 import select
 import threading
 import time
@@ -195,6 +196,11 @@ class InFlightStoreTask:
     read_locked_keys: list[ObjectKey]
     """The subset of keys for which reserve_read succeeded
     (i.e., keys holding an L1 read lock that must be released)."""
+
+    read_lock_deadline: float = math.inf
+    """``time.monotonic()`` at which the read locks lapse. The locks are
+    released only before it: a lapsed TTL lock may since have been taken by
+    another reader, and releasing it would take that reader's lock."""
 
     l2_store_result: bool | None = None
     """L2 outcome (True=success, False=failure, None=still in flight)."""
@@ -725,7 +731,9 @@ class StoreController(StorageControllerInterface):
                 )
                 continue
 
-            # Reserve read to get MemoryObj references and hold read locks
+            # Reserve read to get MemoryObj references and hold read locks.
+            # Taken before the locks, so the deadline never trails their TTL.
+            read_lock_deadline = time.monotonic() + self._read_ttl_seconds
             read_results = l1_mgr.reserve_read(target_keys)
 
             successful_keys = []
@@ -797,6 +805,7 @@ class StoreController(StorageControllerInterface):
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
+                read_lock_deadline=read_lock_deadline,
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
                 time.monotonic() + self._read_ttl_seconds
@@ -874,10 +883,9 @@ class StoreController(StorageControllerInterface):
         """Release read locks, publish completion, apply policy L1 deletions
         on success, and remove the tracking entry."""
         adapter_index, task_id = task_key
-        l1_mgr = self._l1_manager
         success = task.l2_store_result
 
-        l1_mgr.finish_read(task.read_locked_keys)
+        self._release_read_locks(task)
         if self._budget_deadlines.pop(task_key, None) is not None:
             self._release_budget(task)
         del self._in_flight_tasks[task_key]
@@ -931,6 +939,28 @@ class StoreController(StorageControllerInterface):
                 task.keys,
             )
 
+    def _release_read_locks(self, task: InFlightStoreTask) -> None:
+        """Release ``task``'s L1 read locks unless their TTL has lapsed.
+
+        A TTL lock taken after it lapsed starts a fresh count for the new
+        reader, so releasing a lapsed lock would take that reader's lock and
+        let L1 delete or evict an object the reader is still using. Skipping
+        the release leaks nothing past one TTL: a lapsed lock nobody re-took
+        is already free, and one that other readers kept extending lapses
+        with their last extension. ``StorageManager.abandon_prefetch_task``
+        makes the same trade-off.
+        """
+        if time.monotonic() < task.read_lock_deadline:
+            self._l1_manager.finish_read(task.read_locked_keys)
+            return
+        logger.warning(
+            "Store task to adapter %d outlived the %s s L1 read lock TTL; "
+            "not releasing its %d lapsed read locks.",
+            task.adapter_index,
+            self._read_ttl_seconds,
+            len(task.read_locked_keys),
+        )
+
     def _delete_from_l1(self, keys: list[ObjectKey]) -> None:
         """Delete ``keys`` from L1 and defer the ones a reader still holds."""
         for key, err in self._l1_manager.delete(keys).items():
@@ -954,7 +984,6 @@ class StoreController(StorageControllerInterface):
         Release all held read locks for any in-flight tasks that
         haven't completed, and drop the queued keys. Called during stop().
         """
-        l1_mgr = self._l1_manager
         for (adapter_index, task_id), task in self._in_flight_tasks.items():
             logger.warning(
                 "Cleaning up in-flight store task %d (adapter %d, %d keys).",
@@ -962,7 +991,7 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(task.read_locked_keys),
             )
-            l1_mgr.finish_read(task.read_locked_keys)
+            self._release_read_locks(task)
         self._in_flight_tasks.clear()
         self._status_in_flight_count = 0
         self._locked_objects.clear()
